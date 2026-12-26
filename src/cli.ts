@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import path from "node:path";
+import { createInterface } from "node:readline";
 import { parseArgs } from "node:util";
 import { pathToFileURL } from "node:url";
 import { missingApiKey } from "./api-key.js";
@@ -7,7 +8,14 @@ import { createFauxModel } from "./faux-model.js";
 import { DEFAULT_MAX_TURNS, runAgent } from "./loop.js";
 import { readMemory } from "./memory.js";
 import { finalAnswer } from "./messages.js";
+import { defaultOutputGuard } from "./output-guard.js";
 import { loadPiModel } from "./pi-model.js";
+import {
+  createPolicyGate,
+  type ApprovalOutcome,
+  type ApprovalRequest,
+  type PolicyMode,
+} from "./policy.js";
 import { agentTools } from "./registry.js";
 import { createSession, parseSessionId, resumeSession, SESSIONS_SUBDIR } from "./session.js";
 
@@ -15,7 +23,7 @@ const HELP = `myagent — agent loop with read_file, write_file, edit_file, bash
 
 Usage:
   myagent -p "Read sample.txt" --provider faux
-  myagent -p 'Edit sample.txt, replace "hello" with "goodbye", and verify' --provider faux
+  myagent -p 'Edit sample.txt, replace "hello" with "goodbye", and verify' --provider faux --allow-all
   myagent -p "Read sample.txt" --provider anthropic --model claude-haiku-4-5
   myagent --resume -p "What did I ask before?" --provider faux
 
@@ -31,13 +39,16 @@ Options:
                              Default: ${SESSIONS_SUBDIR} in the working directory.
       --faux-context-window  Context window in tokens for --provider faux, so
                              compaction can run offline
+      --policy               enforce (default) or shadow
+      --allow-all            Skip permission prompts and denials. Unsafe.
   -h, --help
 
 The API key is that provider's own environment variable, read by
 @earendil-works/pi-ai. Examples: OPENAI_API_KEY, ANTHROPIC_API_KEY
 (or ANTHROPIC_OAUTH_TOKEN), GEMINI_API_KEY. There is no MYAGENT_API_KEY.
 
-bash runs with your permissions. This step does not ask before it runs a command.
+bash runs with your permissions. In enforce mode a command asks first.
+Without a terminal the ask is denied. --allow-all skips that check.
 `;
 
 export interface CliIo {
@@ -45,6 +56,10 @@ export interface CliIo {
   stderr: (text: string) => void;
   env: NodeJS.ProcessEnv;
   cwd: string;
+  /** When true, an `ask` verdict prompts. Default: stdin and stderr are both TTYs. */
+  isTTY?: boolean;
+  /** One line of approval input. Default: read from stdin. */
+  readLine?: () => Promise<string>;
 }
 
 export async function main(argv: string[], io: CliIo): Promise<number> {
@@ -57,6 +72,8 @@ export async function main(argv: string[], io: CliIo): Promise<number> {
     resume?: string;
     "sessions-dir"?: string;
     "faux-context-window"?: string;
+    policy?: string;
+    "allow-all"?: boolean;
     help?: boolean;
   };
   try {
@@ -71,6 +88,8 @@ export async function main(argv: string[], io: CliIo): Promise<number> {
         resume: { type: "string" },
         "sessions-dir": { type: "string" },
         "faux-context-window": { type: "string" },
+        policy: { type: "string" },
+        "allow-all": { type: "boolean" },
         help: { type: "boolean", short: "h" },
       },
       strict: true,
@@ -107,9 +126,11 @@ export async function main(argv: string[], io: CliIo): Promise<number> {
 
   let maxTurns: number;
   let fauxWindow: number | undefined;
+  let policyMode: PolicyMode;
   try {
     maxTurns = parseMaxTurns(values["max-turns"] ?? io.env.MYAGENT_MAX_TURNS);
     fauxWindow = parseFauxWindow(values["faux-context-window"], provider);
+    policyMode = parsePolicyMode(values.policy);
   } catch (err) {
     io.stderr(`${err instanceof Error ? err.message : String(err)}\n`);
     return 1;
@@ -149,11 +170,22 @@ export async function main(argv: string[], io: CliIo): Promise<number> {
     if (opened.warning) io.stderr(`${opened.warning}\n`);
     io.stderr(`session ${opened.id}\n`);
 
+    const interactive = io.isTTY ?? Boolean(process.stdin.isTTY && process.stderr.isTTY);
+    const policy = createPolicyGate({
+      mode: policyMode,
+      allowAll: values["allow-all"] === true,
+      requestApproval:
+        policyMode === "enforce" && values["allow-all"] !== true && interactive
+          ? (req) => promptApproval(req, io)
+          : undefined,
+    });
     const messages = await runAgent([{ role: "user", content: prompt, timestamp: Date.now() }], agentTools, {
       model,
       maxTurns,
       cwd,
       session: opened.session,
+      policy,
+      outputGuard: defaultOutputGuard,
       onToolCall(call) {
         io.stderr(`tool ${call.name} ${JSON.stringify(call.arguments)}\n`);
       },
@@ -177,6 +209,38 @@ function parseMaxTurns(raw: string | undefined): number {
     throw new Error(`--max-turns must be a positive integer, got "${raw}".`);
   }
   return Number(raw);
+}
+
+function parsePolicyMode(raw: string | undefined): PolicyMode {
+  if (raw === undefined || raw === "") return "enforce";
+  if (raw === "enforce" || raw === "shadow") return raw;
+  throw new Error(`--policy must be enforce or shadow, got "${raw}".`);
+}
+
+async function promptApproval(req: ApprovalRequest, io: CliIo): Promise<ApprovalOutcome> {
+  io.stderr(`Allow ${req.action.tool}? ${req.reason}\n[o]nce / [s]ession / [d]eny `);
+  let line = "";
+  try {
+    line = io.readLine ? await io.readLine() : await readStdinLine();
+  } catch {
+    return "deny";
+  }
+  const answer = line.trim().toLowerCase();
+  if (answer === "o" || answer === "once") return "once";
+  if (answer === "s" || answer === "session") return "session";
+  return "deny";
+}
+
+function readStdinLine(): Promise<string> {
+  const rl = createInterface({ input: process.stdin, output: process.stderr });
+  return new Promise((resolve, reject) => {
+    rl.once("close", () => resolve(""));
+    rl.question("", (answer) => {
+      rl.close();
+      resolve(answer);
+    });
+    rl.once("error", reject);
+  });
 }
 
 function parseFauxWindow(raw: string | undefined, provider: string): number | undefined {

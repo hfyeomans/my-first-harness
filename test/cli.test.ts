@@ -14,6 +14,7 @@ function io(cwd: string, env: NodeJS.ProcessEnv = {}): CliIo & { out: () => stri
   return {
     cwd,
     env,
+    isTTY: false,
     stdout: (text) => {
       out += text;
     },
@@ -36,6 +37,8 @@ test("prints help", async () => {
   assert.match(streams.out(), /remember/);
   assert.match(streams.out(), /OPENAI_API_KEY/);
   assert.match(streams.out(), /your permissions/);
+  assert.match(streams.out(), /--policy/);
+  assert.match(streams.out(), /--allow-all/);
 });
 
 test("names the provider API key when it is missing", async () => {
@@ -75,7 +78,15 @@ test("faux provider reads, edits, and verifies with bash", async () => {
     await writeFile(path.join(dir, "sample.txt"), "hello from disk\n");
     const streams = io(dir);
     const code = await main(
-      ["-p", 'Edit sample.txt, replace "hello" with "goodbye", and verify', "--provider", "faux", "--cwd", dir],
+      [
+        "-p",
+        'Edit sample.txt, replace "hello" with "goodbye", and verify',
+        "--provider",
+        "faux",
+        "--cwd",
+        dir,
+        "--allow-all",
+      ],
       streams,
     );
     assert.equal(code, 0, streams.err());
@@ -299,6 +310,77 @@ test("a piped answer larger than the pipe buffer is delivered whole", { timeout:
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test("enforce mode denies bash when stdin is not a terminal", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "myagent-cli-deny-"));
+  try {
+    await writeFile(path.join(dir, "sample.txt"), "hello from disk\n");
+    const streams = io(dir);
+    const code = await main(
+      ["-p", 'Edit sample.txt, replace "hello" with "goodbye", and verify', "--provider", "faux", "--cwd", dir],
+      streams,
+    );
+    assert.equal(code, 0, streams.err());
+    assert.match(streams.out(), /no approval prompt is available/);
+    assert.equal(await readFile(path.join(dir, "sample.txt"), "utf8"), "goodbye from disk\n");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("--policy shadow runs bash without a prompt", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "myagent-cli-shadow-"));
+  try {
+    await writeFile(path.join(dir, "sample.txt"), "hello from disk\n");
+    const streams = io(dir);
+    const code = await main(
+      [
+        "-p",
+        'Edit sample.txt, replace "hello" with "goodbye", and verify',
+        "--provider",
+        "faux",
+        "--cwd",
+        dir,
+        "--policy",
+        "shadow",
+      ],
+      streams,
+    );
+    assert.equal(code, 0, streams.err());
+    assert.match(streams.out(), /Updated sample\.txt/);
+    assert.match(streams.out(), /goodbye from disk/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("a terminal prompt can approve bash once", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "myagent-cli-tty-"));
+  try {
+    await writeFile(path.join(dir, "sample.txt"), "hello from disk\n");
+    const streams = io(dir);
+    const code = await main(
+      ["-p", 'Edit sample.txt, replace "hello" with "goodbye", and verify', "--provider", "faux", "--cwd", dir],
+      {
+        ...streams,
+        isTTY: true,
+        readLine: async () => "o",
+      },
+    );
+    assert.equal(code, 0, streams.err());
+    assert.match(streams.err(), /\[o\]nce \/ \[s\]ession \/ \[d\]eny/);
+    assert.match(streams.out(), /Updated sample\.txt/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("--policy rejects a value other than enforce or shadow", async () => {
+  const streams = io(process.cwd());
+  const code = await main(["-p", "hi", "--provider", "faux", "--policy", "open"], streams);
+  assert.equal(code, 1);
+  assert.match(streams.err(), /--policy must be enforce or shadow, got "open"/);
 });
 
 test("the cli process runs the faux model end to end", async () => {

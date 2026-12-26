@@ -2,6 +2,8 @@ import { randomBytes } from "node:crypto";
 import { appendFile, mkdir, readFile, readdir, stat, truncate, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { Message, UserMessage } from "@earendil-works/pi-ai";
+import type { RedactionSummary } from "./output-guard.js";
+import type { PolicyMode, PolicyVerdict } from "./policy.js";
 
 export const SESSIONS_SUBDIR = path.join(".myagent", "sessions");
 
@@ -15,6 +17,17 @@ export interface SessionEntry {
   readonly message: Message;
 }
 
+export interface PolicyRecord {
+  readonly type: "policy";
+  readonly ts: string;
+  readonly tool: string;
+  readonly argsHash: string;
+  readonly mode: PolicyMode;
+  readonly verdict: PolicyVerdict;
+  readonly reason: string;
+  readonly redactions?: RedactionSummary;
+}
+
 export interface Session {
   /** A new array: the newest summary, if any, then every live message. What the model sees next. */
   messages(): Message[];
@@ -23,6 +36,8 @@ export interface Session {
   appendMessage(message: Message): Promise<void>;
   /** Replaces every live entry below `firstKept` with `summary`. `firstKept` must not be a tool result. */
   appendCompaction(input: { reason: CompactionReason; firstKept: number; summary: string }): Promise<void>;
+  /** Audit line. Ignored by `messages()` and by compaction. A memory session drops it. */
+  appendPolicy(record: Omit<PolicyRecord, "type">): Promise<void>;
 }
 
 export interface OpenedSession {
@@ -58,7 +73,7 @@ interface CompactionRecord {
   summary: UserMessage & { content: string };
 }
 
-type BodyRecord = MessageRecord | CompactionRecord;
+type BodyRecord = MessageRecord | CompactionRecord | PolicyRecord;
 
 interface Journal {
   readonly summary: UserMessage | undefined;
@@ -142,6 +157,7 @@ function sessionOver(initial: Journal, file: string | undefined): Session {
         summary: { role: "user", content: summary, timestamp },
       });
     },
+    appendPolicy: (record) => append({ type: "policy", ...record }),
   };
 }
 
@@ -151,6 +167,7 @@ function project(journal: Journal): Message[] {
 }
 
 function fold(journal: Journal, record: BodyRecord): Journal {
+  if (record.type === "policy") return journal;
   if (record.type === "message") {
     if (record.seq !== journal.nextSeq) {
       throw new Error(`expected message seq ${journal.nextSeq}, got ${record.seq}`);
@@ -233,10 +250,38 @@ function parseRecord(text: string): HeaderRecord | BodyRecord {
       }
       return value as unknown as CompactionRecord;
     }
+    case "policy": {
+      if (typeof value["ts"] !== "string") throw new Error("policy ts must be a string");
+      if (typeof value["tool"] !== "string") throw new Error("policy tool must be a string");
+      if (typeof value["argsHash"] !== "string") throw new Error("policy argsHash must be a string");
+      if (value["mode"] !== "enforce" && value["mode"] !== "shadow") {
+        throw new Error(`unknown policy mode ${JSON.stringify(value["mode"])}`);
+      }
+      if (!POLICY_VERDICTS.has(String(value["verdict"]))) {
+        throw new Error(`unknown policy verdict ${JSON.stringify(value["verdict"])}`);
+      }
+      if (typeof value["reason"] !== "string") throw new Error("policy reason must be a string");
+      if (value["redactions"] !== undefined) {
+        const redactions = value["redactions"];
+        if (
+          !isObject(redactions) ||
+          typeof redactions["count"] !== "number" ||
+          !Number.isInteger(redactions["count"]) ||
+          redactions["count"] < 0 ||
+          !Array.isArray(redactions["rules"]) ||
+          redactions["rules"].some((rule) => typeof rule !== "string")
+        ) {
+          throw new Error("policy redactions must be a count and a list of rule names");
+        }
+      }
+      return value as unknown as PolicyRecord;
+    }
     default:
       throw new Error(`unknown record type ${JSON.stringify(value["type"])}`);
   }
 }
+
+const POLICY_VERDICTS = new Set(["allow", "deny", "approved_once", "approved_session", "shadow_flag"]);
 
 function requireSeq(value: unknown, name: string): void {
   if (typeof value !== "number" || !Number.isInteger(value) || value < 1) {

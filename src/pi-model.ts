@@ -11,6 +11,7 @@ const SYSTEM_PROMPT = [
   "edit_file does not change the file when old_string is missing or appears more than once. Call it again with more surrounding text so the match is unique.",
   "bash runs a command with the user's permissions, starting in the working directory, and returns the exit code, stdout, and stderr. A non-zero exit is a result, not a tool failure.",
   "remember appends one line to the project's memory, which later runs see in the snapshot below.",
+  "A tool call can be refused by the permission policy. The error says why. Do not retry the same refused call.",
   "When you have what you need, answer in plain text and stop calling tools.",
 ].join(" ");
 
