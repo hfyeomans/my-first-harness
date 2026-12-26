@@ -119,6 +119,38 @@ test("a bad middle line fails the resume with the file name and line number", as
   await assert.rejects(resumeSession(sessions, opened.id), (err: Error) => err.message.startsWith(`${file}:4: `));
 });
 
+test("resume accepts policy records and keeps them out of messages", async () => {
+  const { work, sessions } = await workspace();
+  const { opened, messages, file } = await readSample(work, sessions);
+  const policy = {
+    type: "policy",
+    ts: "2026-12-26T00:00:00.000Z",
+    tool: "read_file",
+    argsHash: "abc",
+    mode: "enforce",
+    verdict: "allow",
+    reason: "read_file is allowed",
+  };
+  const lines = (await readFile(file, "utf8")).trimEnd().split("\n");
+  await writeFile(file, `${lines[0]}\n${JSON.stringify(policy)}\n${lines.slice(1).join("\n")}\n`);
+
+  const resumed = await resumeSession(sessions, opened.id);
+  assert.deepEqual(resumed.session.messages(), messages);
+  assert.equal(resumed.session.entries()[0]?.seq, 1);
+
+  await resumed.session.appendPolicy({
+    ts: "2026-12-26T00:00:01.000Z",
+    tool: "bash",
+    argsHash: "def",
+    mode: "shadow",
+    verdict: "shadow_flag",
+    reason: "bash needs approval",
+  });
+  const again = await resumeSession(sessions, opened.id);
+  assert.deepEqual(again.session.messages(), messages);
+  assert.match(await readFile(file, "utf8"), /"verdict":"shadow_flag"/);
+});
+
 test("resume after compaction rebuilds the compacted history", async () => {
   const { work, sessions } = await workspace();
   const opened = await createSession(sessions, { provider: "faux", model: "", cwd: work });

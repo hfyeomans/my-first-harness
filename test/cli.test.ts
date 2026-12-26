@@ -4,9 +4,10 @@ import { existsSync } from "node:fs";
 import { appendFile, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { PassThrough } from "node:stream";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { main, type CliIo } from "../src/cli.js";
+import { main, readApprovalLine, type CliIo } from "../src/cli.js";
 
 function io(cwd: string, env: NodeJS.ProcessEnv = {}): CliIo & { out: () => string; err: () => string } {
   let out = "";
@@ -14,6 +15,7 @@ function io(cwd: string, env: NodeJS.ProcessEnv = {}): CliIo & { out: () => stri
   return {
     cwd,
     env,
+    isTTY: false,
     stdout: (text) => {
       out += text;
     },
@@ -36,6 +38,8 @@ test("prints help", async () => {
   assert.match(streams.out(), /remember/);
   assert.match(streams.out(), /OPENAI_API_KEY/);
   assert.match(streams.out(), /your permissions/);
+  assert.match(streams.out(), /--policy/);
+  assert.match(streams.out(), /--allow-all/);
 });
 
 test("names the provider API key when it is missing", async () => {
@@ -75,7 +79,15 @@ test("faux provider reads, edits, and verifies with bash", async () => {
     await writeFile(path.join(dir, "sample.txt"), "hello from disk\n");
     const streams = io(dir);
     const code = await main(
-      ["-p", 'Edit sample.txt, replace "hello" with "goodbye", and verify', "--provider", "faux", "--cwd", dir],
+      [
+        "-p",
+        'Edit sample.txt, replace "hello" with "goodbye", and verify',
+        "--provider",
+        "faux",
+        "--cwd",
+        dir,
+        "--allow-all",
+      ],
       streams,
     );
     assert.equal(code, 0, streams.err());
@@ -299,6 +311,148 @@ test("a piped answer larger than the pipe buffer is delivered whole", { timeout:
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test("enforce mode denies bash when stdin is not a terminal", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "myagent-cli-deny-"));
+  try {
+    await writeFile(path.join(dir, "sample.txt"), "hello from disk\n");
+    const streams = io(dir);
+    const code = await main(
+      ["-p", 'Edit sample.txt, replace "hello" with "goodbye", and verify', "--provider", "faux", "--cwd", dir],
+      streams,
+    );
+    assert.equal(code, 0, streams.err());
+    assert.match(streams.out(), /no approval prompt is available/);
+    assert.equal(await readFile(path.join(dir, "sample.txt"), "utf8"), "goodbye from disk\n");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("--policy shadow runs bash without a prompt", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "myagent-cli-shadow-"));
+  try {
+    await writeFile(path.join(dir, "sample.txt"), "hello from disk\n");
+    const streams = io(dir);
+    const code = await main(
+      [
+        "-p",
+        'Edit sample.txt, replace "hello" with "goodbye", and verify',
+        "--provider",
+        "faux",
+        "--cwd",
+        dir,
+        "--policy",
+        "shadow",
+      ],
+      streams,
+    );
+    assert.equal(code, 0, streams.err());
+    assert.match(streams.out(), /Updated sample\.txt/);
+    assert.match(streams.out(), /goodbye from disk/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("a terminal prompt can approve bash once", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "myagent-cli-tty-"));
+  try {
+    await writeFile(path.join(dir, "sample.txt"), "hello from disk\n");
+    const streams = io(dir);
+    const code = await main(
+      ["-p", 'Edit sample.txt, replace "hello" with "goodbye", and verify', "--provider", "faux", "--cwd", dir],
+      {
+        ...streams,
+        isTTY: true,
+        readLine: async () => "o",
+      },
+    );
+    assert.equal(code, 0, streams.err());
+    assert.match(streams.err(), /\[o\]nce \/ \[s\]ession \/ \[d\]eny/);
+    assert.match(streams.out(), /Updated sample\.txt/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("readline approvals keep once, session, deny, and EOF", async () => {
+  const once = new PassThrough();
+  once.end("o\n");
+  assert.equal(await readApprovalLine(once, new PassThrough()), "o");
+
+  const session = new PassThrough();
+  session.end("s\n");
+  assert.equal(await readApprovalLine(session, new PassThrough()), "s");
+
+  const deny = new PassThrough();
+  deny.end("d\n");
+  assert.equal(await readApprovalLine(deny, new PassThrough()), "d");
+
+  const eof = new PassThrough();
+  eof.end();
+  assert.equal(await readApprovalLine(eof, new PassThrough()), "");
+});
+
+test("a mocked terminal stream can approve, session-approve, deny, or EOF", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "myagent-cli-stream-"));
+  try {
+    await writeFile(path.join(dir, "sample.txt"), "hello from disk\n");
+    const prompt = 'Edit sample.txt, replace "hello" with "goodbye", and verify';
+
+    const onceIn = new PassThrough();
+    onceIn.end("once\n");
+    const once = io(dir);
+    assert.equal(
+      await main(["-p", prompt, "--provider", "faux", "--cwd", dir], { ...once, isTTY: true, stdin: onceIn }),
+      0,
+      once.err(),
+    );
+    assert.match(once.out(), /Updated sample\.txt/);
+
+    await writeFile(path.join(dir, "sample.txt"), "hello from disk\n");
+    const sessionIn = new PassThrough();
+    sessionIn.end("session\n");
+    const session = io(dir);
+    assert.equal(
+      await main(["-p", prompt, "--provider", "faux", "--cwd", dir], { ...session, isTTY: true, stdin: sessionIn }),
+      0,
+      session.err(),
+    );
+    assert.match(session.out(), /Updated sample\.txt/);
+
+    await writeFile(path.join(dir, "sample.txt"), "hello from disk\n");
+    const denyIn = new PassThrough();
+    denyIn.end("d\n");
+    const deny = io(dir);
+    assert.equal(
+      await main(["-p", prompt, "--provider", "faux", "--cwd", dir], { ...deny, isTTY: true, stdin: denyIn }),
+      0,
+      deny.err(),
+    );
+    assert.match(deny.out(), /bash needs approval/);
+
+    await writeFile(path.join(dir, "sample.txt"), "hello from disk\n");
+    const eofIn = new PassThrough();
+    eofIn.end();
+    const eof = io(dir);
+    assert.equal(
+      await main(["-p", prompt, "--provider", "faux", "--cwd", dir], { ...eof, isTTY: true, stdin: eofIn }),
+      0,
+      eof.err(),
+    );
+    assert.match(eof.out(), /bash needs approval/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("--policy rejects a value other than enforce or shadow", async () => {
+  const streams = io(process.cwd());
+  const code = await main(["-p", "hi", "--provider", "faux", "--policy", "open"], streams);
+  assert.equal(code, 1);
+  assert.match(streams.err(), /--policy must be enforce or shadow, got "open"/);
 });
 
 test("the cli process runs the faux model end to end", async () => {

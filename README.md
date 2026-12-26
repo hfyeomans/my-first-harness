@@ -1,6 +1,6 @@
 # my-first-harness
 
-A small coding agent you can read in one sitting. The loop is `runAgent` in `src/loop.ts`. Model calls go through `@earendil-works/pi-ai`. The tools are `read_file`, `write_file`, `edit_file`, `bash`, and `remember`. A run is saved as a session you can resume, and a long conversation is compacted so it fits the model's context window. This step adds a memory file: a note saved with `remember` is snapshotted into the system prompt of the next run.
+A small coding agent you can read in one sitting. The loop is `runAgent` in `src/loop.ts`. Model calls go through `@earendil-works/pi-ai`. The tools are `read_file`, `write_file`, `edit_file`, `bash`, and `remember`. A run is saved as a session you can resume, and a long conversation is compacted so it fits the model's context window. A note saved with `remember` is snapshotted into the system prompt of the next run. This step adds a permission gate before each tool and a secret guard on each tool result.
 
 `@earendil-works/pi-ai` is the published name of the `packages/ai` package from [pi](https://github.com/earendil-works/pi). This repo was written against version 1.4.0.
 
@@ -41,7 +41,7 @@ The `session` and `tool` lines are stderr. The answer is stdout.
 If the prompt contains `replace "..." with "..."`, the same script reads the file, calls `edit_file`, then runs `grep` to check the new text:
 
 ```bash
-pnpm exec tsx src/cli.ts -p 'Edit sample.txt, replace "hello" with "goodbye", and verify' --provider faux
+pnpm exec tsx src/cli.ts -p 'Edit sample.txt, replace "hello" with "goodbye", and verify' --provider faux --allow-all
 ```
 
 ```
@@ -56,7 +56,7 @@ stdout:
 stderr:
 ```
 
-That overwrites `sample.txt`. The `session` line and the three `tool` lines are stderr. The rest is stdout.
+That overwrites `sample.txt`. The `session` line and the three `tool` lines are stderr. The rest is stdout. `--allow-all` is there because `bash` asks, and this example is meant to run without a prompt. See [Permissions & Output Guard](#permissions--output-guard).
 
 After `pnpm build`, the compiled CLI is the same program:
 
@@ -80,6 +80,8 @@ Pick a provider and a model id with flags or environment variables:
 | `--resume [id]` | | Continue a saved session with this prompt. With no id, the session written to most recently. |
 | `--sessions-dir` | `MYAGENT_SESSIONS_DIR` | Where sessions are saved. Default: `.myagent/sessions` in the working directory. |
 | `--faux-context-window` | | A context window in tokens for `--provider faux`, so compaction can run offline. Only with `faux`. |
+| `--policy` | | `enforce` (default) or `shadow`. |
+| `--allow-all` | | Skip permission prompts and denials. Unsafe; for local testing. |
 
 The API key is the provider's own variable. pi-ai reads it. This program does not have a separate key variable.
 
@@ -105,7 +107,7 @@ Start at `runAgent` in `src/loop.ts`.
 1. It appends the history to the session, compacts if the session is getting too big (see [Compaction](#compaction)), and calls `model.complete` with `session.messages()`. For a real provider, that model is `piModel` in `src/pi-model.ts`, which calls pi-ai's `models.complete` with the declarations from `toolDeclarations` and a short system prompt. The prompt names the five tools, says that a non-zero bash exit is a result, says that bash runs with the user's permissions, and appends the memory snapshot taken at the start of the run (see [Memory](#memory)). The CLI passes `agentTools` from `src/registry.ts`. A test can pass a different list.
 2. The assistant message comes back as pi-ai sent it. `classifyReply` (`src/messages.ts`) decides what it means. `stop` and `toolUse` are accepted and appended. A context overflow is retried once after compacting. Any other stop throws. A `length` stop throws `The model stopped because it hit its output limit.` An error throws the provider's message. A refused reply is never appended. `toolCallsOf` collects content blocks whose `type` is `"toolCall"`.
 3. When there are no tool calls, `runAgent` returns. That assistant text is the answer. `finalAnswer` finds it, and `main` writes it to stdout.
-4. When there are tool calls, `main`'s `onToolCall` writes a `tool <name> <json>` line to stderr. Then the private `executeTool` calls `findTool`. An unknown name becomes `{ ok: false, error }`. Otherwise it calls `parse` and `run`. If either throws, that error is also `{ ok: false }`. The loop keeps going.
+4. When there are tool calls, `main`'s `onToolCall` writes a `tool <name> <json>` line to stderr. Then the private `executeTool` calls `findTool`. An unknown name becomes `{ ok: false, error }`. Otherwise it calls `parse`. Invalid arguments never reach the permission gate. After a successful parse, an optional `PolicyGate` decides whether `run` may proceed. After `run`, an optional `OutputGuard` redacts secrets in the result. A denial, a throw, or a failed `parse` is `{ ok: false, error }`. The loop keeps going.
 5. `toolResultMessage` is the only conversion. It turns our `ToolResult` into a pi-ai message with `role: "toolResult"`, `toolCallId`, `toolName`, and `isError`. That message is appended, and the loop calls the model again with what the session holds.
 6. Each accepted reply counts as one turn. Summary calls and a reply refused as too long do not. `DEFAULT_MAX_TURNS` is 8. Tool calls from the last allowed reply still run, and then `runAgent` returns without another model call. `finalAnswer` is undefined in that case, and `main` exits with status 1 and writes `stopped after N model turns` to stderr.
 
@@ -244,7 +246,7 @@ Each stream stops at 100000 bytes. The label becomes `stdout (truncated):` or `s
 
 If the command runs longer than 30000 milliseconds, the tool kills the process group, destroys the output pipes, and returns `{ ok: false, error: "Command timed out after 30000ms." }` at that deadline. There is no exit code to show, and output from before the kill is discarded. Killing the group matters because a child such as `sleep` would otherwise keep running. A descendant that leaves the group, for example with `setsid`, can still hold the pipes. The tool does not wait for those pipes to close.
 
-`bash` is not jailed to the working directory. It runs with your permissions and can `cd` anywhere you can. `read_file`, `write_file`, and `edit_file` cannot. This step does not ask before it runs a command. A later step can add a permission check. There is no safety prompt here.
+`bash` is not jailed to the working directory. It runs with your permissions and can `cd` anywhere you can. `read_file`, `write_file`, and `edit_file` cannot. The permission gate asks before a command runs. See [Permissions & Output Guard](#permissions--output-guard).
 
 ## Types
 
@@ -258,6 +260,27 @@ pi-ai's shapes, and the sketch they replace:
 | `{ role: "assistant", text, toolCalls }` | `{ role: "assistant", content }`. Text and tool calls are content blocks. A tool call has `arguments`, not `args`. |
 | `{ role: "tool", callId, result }` | `{ role: "toolResult", toolCallId, toolName, content, isError }`. Our `ToolResult` (`{ ok: true, output }` or `{ ok: false, error }`) is converted by `toolResultMessage`. |
 | `Tool.schema: JSONSchema` | `Tool.parameters`, a TypeBox schema, which is what pi-ai's `Tool` and `validateToolArguments` take. |
-| `runAgent(history, tools)` | `runAgent(history, tools, options)`. `options.model` is required because the loop does not pick a provider itself. `options.maxTurns`, `options.cwd`, `options.onToolCall`, and `options.session` live there too. The CLI passes `agentTools`. |
+| `runAgent(history, tools)` | `runAgent(history, tools, options)`. `options.model` is required because the loop does not pick a provider itself. `options.maxTurns`, `options.cwd`, `options.onToolCall`, `options.session`, `options.policy`, and `options.outputGuard` live there too. The CLI passes `agentTools`, `createPolicyGate`, and `defaultOutputGuard`. |
 
 `ToolContext` is `{ cwd: string }`.
+
+## Permissions & Output Guard
+
+Two hooks sit in `executeTool` in `src/loop.ts`. The permission gate runs after `tool.parse(call.arguments)` and before `tool.run(args, ctx)`, so it sees the same validated arguments `run` will see. The output guard runs after `tool.run` and before `session.appendMessage`, so a redacted result is what the model and the session file both get. `policy` and `outputGuard` are optional on `RunAgentOptions`. Unit tests that omit them keep the old path. The CLI wires `createPolicyGate` and `defaultOutputGuard` by default.
+
+A denial is `{ ok: false, error }`. The loop does not throw. The model reads the error and can try a different call.
+
+`src/policy.ts` is the gate. `evaluate` returns `allow`, `deny`, or `ask`. An approval is bound to `argsHash`, the SHA-256 of the tool name, a NUL, and a sorted-key JSON encoding of the arguments. Approving one call for the rest of the session never approves a different command or a mutated argument list. `once` approves only that call.
+
+Default rules:
+
+- `read_file` and `remember` are allowed, except secret paths such as `.env`, `.ssh/*`, `.aws/*`, `*.pem`, and `id_rsa`, which ask.
+- `write_file` and `edit_file` are allowed for ordinary files inside the working directory, and ask for sensitive dotfiles such as `.env`, `.git/config`, and `.bashrc`.
+- `bash` asks, and denies obvious destructive or exfil patterns such as `rm -rf /`, piping a download into a shell, or sending `env` to `curl`.
+- Any other tool asks.
+
+In `enforce` mode, `ask` with no `requestApproval` (a non-TTY or headless run) is denied. The CLI prompts `[o]nce / [s]ession / [d]eny` only when stdin and stderr are terminals. EOF or an unknown answer is deny. `--policy shadow` logs a `shadow_flag` and still runs the tool. `--allow-all` skips prompts and denials; it is unsafe.
+
+`src/output-guard.ts` scans both `output` and `error` for known secret shapes: Anthropic and OpenAI keys, GitHub tokens, AWS access keys, PEM private keys, bearer tokens, JWTs, and `*_API_KEY` / `*_SECRET` / `*_TOKEN` / `PASSWORD=` assignments with a non-trivial value. Each match becomes `[REDACTED:<rule>]`. When anything was redacted, a short warning is appended telling the model not to echo or re-read the secret.
+
+Each gated call appends a `type: "policy"` record to the session JSONL: tool, `argsHash`, mode, verdict, reason, and any redactions. `session.messages()` ignores those records, so they never enter the model history or compaction. `resumeSession` parses them and keeps message `seq` numbering unchanged.
