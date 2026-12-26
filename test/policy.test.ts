@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import { test } from "node:test";
 import {
   argsHash,
@@ -7,6 +10,7 @@ import {
   createPolicyGate,
   defaultEvaluate,
   defaultPolicyGate,
+  evaluateDefault,
   toolAction,
 } from "../src/policy.js";
 
@@ -105,4 +109,30 @@ test("allow-all skips ask and deny", async () => {
   const denied = await authorize(gate, toolAction("bash", { command: "rm -rf /" }, "/tmp"), new Set());
   assert.equal(denied.allowed, true);
   assert.equal(denied.verdict, "allow");
+});
+
+test("a symlink to a sensitive file still asks", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "myagent-policy-link-"));
+  try {
+    await writeFile(path.join(dir, ".env"), "SECRET=1\n");
+    await symlink(".env", path.join(dir, "notes.txt"));
+    const gate = createPolicyGate({ mode: "enforce" });
+    const asked = await gate.evaluate(toolAction("read_file", { path: "notes.txt" }, dir));
+    assert.equal(asked.kind, "ask");
+
+    await writeFile(path.join(dir, "plain.txt"), "hello\n");
+    await symlink("plain.txt", path.join(dir, "alias.txt"));
+    const allowed = await evaluateDefault(toolAction("read_file", { path: "alias.txt" }, dir));
+    assert.equal(allowed.kind, "allow");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("mkfs in a search string asks, while a real mkfs command is denied", () => {
+  const cwd = "/tmp/work";
+  assert.equal(defaultEvaluate(toolAction("bash", { command: 'grep "mkfs" file.txt' }, cwd)).kind, "ask");
+  assert.equal(defaultEvaluate(toolAction("bash", { command: "mkfs.ext4 /dev/sda" }, cwd)).kind, "deny");
+  assert.equal(defaultEvaluate(toolAction("bash", { command: "sudo mkfs.ext4 /dev/sda" }, cwd)).kind, "deny");
+  assert.equal(defaultEvaluate(toolAction("bash", { command: "echo hi; mkfs /dev/sdb" }, cwd)).kind, "deny");
 });

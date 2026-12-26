@@ -4,9 +4,10 @@ import { existsSync } from "node:fs";
 import { appendFile, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { PassThrough } from "node:stream";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { main, type CliIo } from "../src/cli.js";
+import { main, readApprovalLine, type CliIo } from "../src/cli.js";
 
 function io(cwd: string, env: NodeJS.ProcessEnv = {}): CliIo & { out: () => string; err: () => string } {
   let out = "";
@@ -371,6 +372,77 @@ test("a terminal prompt can approve bash once", async () => {
     assert.equal(code, 0, streams.err());
     assert.match(streams.err(), /\[o\]nce \/ \[s\]ession \/ \[d\]eny/);
     assert.match(streams.out(), /Updated sample\.txt/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("readline approvals keep once, session, deny, and EOF", async () => {
+  const once = new PassThrough();
+  once.end("o\n");
+  assert.equal(await readApprovalLine(once, new PassThrough()), "o");
+
+  const session = new PassThrough();
+  session.end("s\n");
+  assert.equal(await readApprovalLine(session, new PassThrough()), "s");
+
+  const deny = new PassThrough();
+  deny.end("d\n");
+  assert.equal(await readApprovalLine(deny, new PassThrough()), "d");
+
+  const eof = new PassThrough();
+  eof.end();
+  assert.equal(await readApprovalLine(eof, new PassThrough()), "");
+});
+
+test("a mocked terminal stream can approve, session-approve, deny, or EOF", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "myagent-cli-stream-"));
+  try {
+    await writeFile(path.join(dir, "sample.txt"), "hello from disk\n");
+    const prompt = 'Edit sample.txt, replace "hello" with "goodbye", and verify';
+
+    const onceIn = new PassThrough();
+    onceIn.end("once\n");
+    const once = io(dir);
+    assert.equal(
+      await main(["-p", prompt, "--provider", "faux", "--cwd", dir], { ...once, isTTY: true, stdin: onceIn }),
+      0,
+      once.err(),
+    );
+    assert.match(once.out(), /Updated sample\.txt/);
+
+    await writeFile(path.join(dir, "sample.txt"), "hello from disk\n");
+    const sessionIn = new PassThrough();
+    sessionIn.end("session\n");
+    const session = io(dir);
+    assert.equal(
+      await main(["-p", prompt, "--provider", "faux", "--cwd", dir], { ...session, isTTY: true, stdin: sessionIn }),
+      0,
+      session.err(),
+    );
+    assert.match(session.out(), /Updated sample\.txt/);
+
+    await writeFile(path.join(dir, "sample.txt"), "hello from disk\n");
+    const denyIn = new PassThrough();
+    denyIn.end("d\n");
+    const deny = io(dir);
+    assert.equal(
+      await main(["-p", prompt, "--provider", "faux", "--cwd", dir], { ...deny, isTTY: true, stdin: denyIn }),
+      0,
+      deny.err(),
+    );
+    assert.match(deny.out(), /bash needs approval/);
+
+    await writeFile(path.join(dir, "sample.txt"), "hello from disk\n");
+    const eofIn = new PassThrough();
+    eofIn.end();
+    const eof = io(dir);
+    assert.equal(
+      await main(["-p", prompt, "--provider", "faux", "--cwd", dir], { ...eof, isTTY: true, stdin: eofIn }),
+      0,
+      eof.err(),
+    );
+    assert.match(eof.out(), /bash needs approval/);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

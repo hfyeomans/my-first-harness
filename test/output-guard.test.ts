@@ -51,3 +51,26 @@ test("leaves short placeholders and bare variable names alone", () => {
   assert.equal(clean.redactions.count, 0);
   assert.deepEqual(clean.result, { ok: true, output: "OPENAI_API_KEY\nPASSWORD=short\nTOKEN=changeme\nuse $API_KEY" });
 });
+
+test("redacts a truncated PEM block that has no footer", () => {
+  const truncated = inspect("-----BEGIN PRIVATE KEY-----\nMIIEvAIBADANBgkqhkiG9w0BAQEFAASC");
+  assert.equal(truncated.redactions.count, 1);
+  assert.deepEqual(truncated.redactions.rules, ["pem"]);
+  assert.equal(truncated.result.ok, true);
+  if (truncated.result.ok) {
+    assert.match(truncated.result.output, /\[REDACTED:pem\]/);
+    assert.doesNotMatch(truncated.result.output, /BEGIN PRIVATE KEY/);
+    assert.doesNotMatch(truncated.result.output, /MIIEvAIBADANBgkqhkiG9w0BAQEFAASC/);
+  }
+});
+
+test("assignment does not recount a value already redacted by a more specific rule", () => {
+  const assigned = inspect("TEST_API_KEY=sk-ant-abcdefghijklmnopqrstuvwxyz1234");
+  assert.equal(assigned.redactions.count, 1);
+  assert.deepEqual(assigned.redactions.rules, ["anthropic"]);
+  assert.equal(assigned.result.ok, true);
+  if (assigned.result.ok) {
+    assert.match(assigned.result.output, /TEST_API_KEY=\[REDACTED:anthropic\]/);
+    assert.doesNotMatch(assigned.result.output, /\[REDACTED:assignment\]/);
+  }
+});

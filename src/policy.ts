@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { lstat, realpath } from "node:fs/promises";
 import path from "node:path";
 
 export type PolicyMode = "enforce" | "shadow";
@@ -47,20 +48,35 @@ const READ_SECRET_NAMES = new Set([".env", ".npmrc", "id_rsa", "id_ed25519"]);
 const WRITE_SECRET_NAMES = new Set([".env", ".npmrc", ".bashrc", ".zshrc", ".profile"]);
 const SECRET_DIRS = new Set([".ssh", ".aws"]);
 
+// Command position: start, or after a separator, optional sudo, and env assignments.
+const AT_COMMAND =
+  String.raw`(?:^|&&|\|\||[;\n|]|\$\(|` + "`" + String.raw`)\s*(?:sudo\s+)?(?:env\s+)?(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*`;
+
 const BASH_DENY: readonly { pattern: RegExp; reason: string }[] = [
-  { pattern: /\brm\s+(?:-[^\s]*\s+)*-r[fF]\s+(?:\/|~|\$HOME)(?:\/|\s|$)/, reason: "recursive delete of / or ~" },
-  { pattern: /\brm\s+(?:-[^\s]*\s+)*-fr\s+(?:\/|~|\$HOME)(?:\/|\s|$)/, reason: "recursive delete of / or ~" },
-  { pattern: /\b(?:curl|wget)\b[\s\S]*\|\s*(?:ba)?sh\b/, reason: "pipe download into a shell" },
   {
-    pattern: /\b(?:env|printenv)\b[\s\S]*\|\s*(?:curl|wget|nc|ncat|netcat)\b/,
+    pattern: new RegExp(AT_COMMAND + String.raw`rm\s+(?:-[^\s]*\s+)*-r[fF]\s+(?:\/|~|\$HOME)(?:\/|\s|$)`),
+    reason: "recursive delete of / or ~",
+  },
+  {
+    pattern: new RegExp(AT_COMMAND + String.raw`rm\s+(?:-[^\s]*\s+)*-fr\s+(?:\/|~|\$HOME)(?:\/|\s|$)`),
+    reason: "recursive delete of / or ~",
+  },
+  {
+    pattern: new RegExp(AT_COMMAND + String.raw`(?:curl|wget)\b[\s\S]*\|\s*(?:ba)?sh\b`),
+    reason: "pipe download into a shell",
+  },
+  {
+    pattern: new RegExp(AT_COMMAND + String.raw`(?:env|printenv)\b[\s\S]*\|\s*(?:curl|wget|nc|ncat|netcat)\b`),
     reason: "pipe environment to a network tool",
   },
   {
-    pattern: /(?:^|[\s;|&])(?:cat|less|head|tail|grep)\b[\s\S]*\.env\b[\s\S]*\|\s*(?:curl|wget|nc|ncat|netcat)\b/,
+    pattern: new RegExp(
+      AT_COMMAND + String.raw`(?:cat|less|head|tail|grep)\b[\s\S]*\.env\b[\s\S]*\|\s*(?:curl|wget|nc|ncat|netcat)\b`,
+    ),
     reason: "pipe .env to a network tool",
   },
-  { pattern: /\bmkfs(?:\.\w+)?\b/, reason: "mkfs" },
-  { pattern: /\bdd\b[\s\S]*\bof=\/dev\//, reason: "dd to a device" },
+  { pattern: new RegExp(AT_COMMAND + String.raw`mkfs(?:\.\w+)?\b`), reason: "mkfs" },
+  { pattern: new RegExp(AT_COMMAND + String.raw`dd\b[\s\S]*\bof=\/dev\/`), reason: "dd to a device" },
 ];
 
 /** Deterministic JSON: object keys sorted, arrays kept in order. */
@@ -83,7 +99,7 @@ export function createPolicyGate(options: PolicyGateOptions = {}): PolicyGate {
     requestApproval: options.requestApproval,
     async evaluate(action) {
       if (options.allowAll) return { kind: "allow", reason: "allow-all" };
-      return defaultEvaluate(action);
+      return evaluateDefault(action);
     },
   };
 }
@@ -135,6 +151,27 @@ export async function authorize(
     return { allowed: true, verdict: "approved_session", reason: decided.reason };
   }
   return { allowed: false, verdict: "deny", reason: decided.reason };
+}
+
+export async function evaluateDefault(action: ToolAction): Promise<PolicyAction> {
+  const decided = defaultEvaluate(action);
+  if (action.tool !== "read_file" && action.tool !== "write_file" && action.tool !== "edit_file") {
+    return decided;
+  }
+  const rel = pathArg(action.args);
+  if (rel === undefined) return decided;
+
+  const resolved = await resolvePolicyPath(rel, action.cwd, action.tool !== "read_file");
+  if (resolved.kind === "ask") return { kind: "ask", reason: resolved.reason };
+
+  const sensitive = action.tool === "read_file" ? isSecretReadPath : isSecretWritePath;
+  if (sensitive(rel) || sensitive(resolved.path)) {
+    return {
+      kind: "ask",
+      reason: action.tool === "read_file" ? `${rel} looks like a secret path` : `${rel} is a sensitive path`,
+    };
+  }
+  return decided.kind === "ask" ? decided : { kind: "allow", reason: decided.reason };
 }
 
 export function defaultEvaluate(action: ToolAction): PolicyAction {
@@ -201,6 +238,55 @@ function inSecretDir(normalized: string): boolean {
 
 function normalizeRel(rel: string): string {
   return rel.replaceAll("\\", "/").replace(/^\.\//, "");
+}
+
+async function resolvePolicyPath(
+  rel: string,
+  cwd: string,
+  writing: boolean,
+): Promise<{ kind: "path"; path: string } | { kind: "ask"; reason: string }> {
+  const full = path.resolve(cwd, rel);
+  try {
+    return { kind: "path", path: await realpath(full) };
+  } catch (err) {
+    if (!isNotFound(err)) return { kind: "ask", reason: `${rel} could not be resolved` };
+  }
+
+  try {
+    const listed = await lstat(full);
+    if (listed.isSymbolicLink()) return { kind: "ask", reason: `${rel} is a symlink that could not be resolved` };
+  } catch (err) {
+    if (!isNotFound(err)) return { kind: "ask", reason: `${rel} could not be resolved` };
+  }
+
+  if (!writing) return { kind: "path", path: full };
+
+  const suffix: string[] = [];
+  let current = full;
+  while (true) {
+    suffix.unshift(path.basename(current));
+    const parent = path.dirname(current);
+    if (parent === current) return { kind: "ask", reason: `${rel} could not be resolved` };
+    current = parent;
+    try {
+      const realParent = await realpath(current);
+      return { kind: "path", path: path.join(realParent, ...suffix) };
+    } catch (err) {
+      if (!isNotFound(err)) return { kind: "ask", reason: `${rel} could not be resolved` };
+      try {
+        const listed = await lstat(current);
+        if (listed.isSymbolicLink()) {
+          return { kind: "ask", reason: `${rel} is a symlink that could not be resolved` };
+        }
+      } catch (listedErr) {
+        if (!isNotFound(listedErr)) return { kind: "ask", reason: `${rel} could not be resolved` };
+      }
+    }
+  }
+}
+
+function isNotFound(err: unknown): boolean {
+  return typeof err === "object" && err !== null && "code" in err && err.code === "ENOENT";
 }
 
 function sortValue(value: unknown): unknown {

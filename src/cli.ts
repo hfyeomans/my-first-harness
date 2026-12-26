@@ -60,6 +60,8 @@ export interface CliIo {
   isTTY?: boolean;
   /** One line of approval input. Default: read from stdin. */
   readLine?: () => Promise<string>;
+  /** Approval input stream. Default: `process.stdin`. */
+  stdin?: NodeJS.ReadableStream;
 }
 
 export async function main(argv: string[], io: CliIo): Promise<number> {
@@ -221,7 +223,7 @@ async function promptApproval(req: ApprovalRequest, io: CliIo): Promise<Approval
   io.stderr(`Allow ${req.action.tool}? ${req.reason}\n[o]nce / [s]ession / [d]eny `);
   let line = "";
   try {
-    line = io.readLine ? await io.readLine() : await readStdinLine();
+    line = io.readLine ? await io.readLine() : await readApprovalLine(io.stdin ?? process.stdin);
   } catch {
     return "deny";
   }
@@ -231,15 +233,29 @@ async function promptApproval(req: ApprovalRequest, io: CliIo): Promise<Approval
   return "deny";
 }
 
-function readStdinLine(): Promise<string> {
-  const rl = createInterface({ input: process.stdin, output: process.stderr });
+/** Read one approval line. Resolves with the answer before closing, so EOF does not wipe it. */
+export function readApprovalLine(
+  input: NodeJS.ReadableStream,
+  output: NodeJS.WritableStream = process.stderr,
+): Promise<string> {
+  const rl = createInterface({ input, output });
   return new Promise((resolve, reject) => {
-    rl.once("close", () => resolve(""));
+    let settled = false;
+    const finish = (value: string): void => {
+      if (settled) return;
+      settled = true;
+      resolve(value);
+    };
+    rl.once("close", () => finish(""));
     rl.question("", (answer) => {
+      finish(answer);
       rl.close();
-      resolve(answer);
     });
-    rl.once("error", reject);
+    rl.once("error", (err) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    });
   });
 }
 

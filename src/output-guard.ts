@@ -40,7 +40,7 @@ const RULES: readonly Rule[] = [
   },
   {
     name: "pem",
-    pattern: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
+    pattern: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/g,
     replace: () => "[REDACTED:pem]",
   },
   {
@@ -59,7 +59,7 @@ const RULES: readonly Rule[] = [
       /\b((?:[A-Z][A-Z0-9_]*_)?(?:API_KEY|SECRET|TOKEN)|PASSWORD)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s'"]+))/g,
     replace: (match, key: string, quotedDouble: string, quotedSingle: string, bare: string) => {
       const value = quotedDouble || quotedSingle || bare || "";
-      if (!isNonTrivial(value)) return match;
+      if (isRedactedPlaceholder(value) || !isNonTrivial(value)) return match;
       const quote =
         quotedDouble !== undefined && match.includes('"')
           ? '"'
@@ -104,6 +104,10 @@ function redact(text: string): { text: string; count: number; rules: string[] } 
     });
   }
   return { text: next, count, rules };
+}
+
+function isRedactedPlaceholder(value: string): boolean {
+  return /^\[REDACTED:[^\]]+\]$/.test(value.trim());
 }
 
 function isNonTrivial(value: string): boolean {
